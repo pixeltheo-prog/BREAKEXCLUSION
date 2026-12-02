@@ -220,7 +220,7 @@ let playerName='', sessionId='';
 // ===== Globale Online-Spieleranzeige über Supabase Realtime Presence =====
 // Keine Datenbanktabelle nötig. Die Realtime-Presence-Liste ist temporär und
 // wird automatisch bereinigt, wenn eine Verbindung ausläuft.
-let onlineChannel=null, onlineTimer=null, onlineSessionKey='', onlineLastTrack=0;
+let onlineChannel=null, onlineClient=null, onlineTimer=null, onlineSessionKey='', onlineLastTrack=0;
 const ONLINE_TOPIC='frontline-online-players';
 function renderOnlinePlayers(){
   const count=byId('onlineCount'),names=byId('onlinePlayerNames');
@@ -240,8 +240,9 @@ function renderOnlinePlayers(){
 }
 async function stopOnlinePresence(){
   if(onlineTimer){clearInterval(onlineTimer);onlineTimer=null}
-  const ch=onlineChannel;onlineChannel=null;onlineSessionKey='';
-  if(ch){try{await ch.untrack()}catch(e){}try{await ch.unsubscribe()}catch(e){}}
+  const ch=onlineChannel,client=onlineClient;onlineChannel=null;onlineClient=null;onlineSessionKey='';
+  if(ch){try{await ch.untrack()}catch(e){}try{if(client?.removeChannel)await client.removeChannel(ch);else await ch.unsubscribe()}catch(e){}}
+  if(client?.realtime){try{client.realtime.disconnect()}catch(e){}}
   renderOnlinePlayers();
 }
 async function startOnlinePresence(user,name){
@@ -250,6 +251,7 @@ async function startOnlinePresence(user,name){
   await stopOnlinePresence();
   onlineSessionKey=user.id;
   const client=window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{params:{eventsPerSecond:5}}});
+  onlineClient=client;
   const ch=client.channel(ONLINE_TOPIC,{config:{presence:{key:user.id},broadcast:{self:false}}});
   onlineChannel=ch;
   ch.on('presence',{event:'sync'},renderOnlinePlayers);
@@ -279,26 +281,31 @@ async function refreshOnlinePresence(name){
     return false;
   }catch(e){log('WARN','Online-Presence-Aktualisierung fehlgeschlagen: '+(e.message||e));return false}
 }
-// Hintergrund-Tabs können Realtime und setInterval pausieren. Beim Zurückkehren
-// sofort neu pingen; falls der Channel nicht mehr verbunden ist, komplett neu abonnieren.
-let onlineResumeBusy=false;
-document.addEventListener('visibilitychange',async()=>{
+// Nach Rückkehr aus einem Hintergrund-Tab die alte Realtime-Verbindung
+// grundsätzlich verwerfen und mit einem frischen Supabase-Client neu verbinden.
+// Das ist zuverlässiger als nur ch.state zu prüfen: ein Socket kann scheinbar
+// noch 'joined' sein, obwohl der Browser ihn im Hintergrund verloren hat.
+let onlineResumeBusy=false,onlineResumeQueued=false;
+async function resumeOnlinePresence(){
   if(document.hidden||!authUser?.id)return;
-  const name=byId('playerName')?.value?.trim()||authUser.user_metadata?.username||'';
-  if(!name||onlineResumeBusy)return;
+  if(onlineResumeBusy){onlineResumeQueued=true;return}
   onlineResumeBusy=true;
   try{
-    if(onlineChannel?.state==='joined'){
-      const ok=await refreshOnlinePresence(name);
-      if(!ok){await stopOnlinePresence();await startOnlinePresence(authUser,name);}
-    }else{
-      await stopOnlinePresence();
-      await startOnlinePresence(authUser,name);
-    }
-    renderOnlinePlayers();
-  }catch(e){log('WARN','Online-Verbindung nach Tab-Wechsel konnte nicht wiederhergestellt werden: '+(e.message||e))}
-  finally{onlineResumeBusy=false}
-});
+    const user=authUser;
+    const name=byId('playerName')?.value?.trim()||user.user_metadata?.username||'';
+    if(!name)return;
+    await stopOnlinePresence();
+    if(document.hidden||authUser?.id!==user.id)return;
+    await startOnlinePresence(user,name);
+  }catch(e){log('WARN','Online-Verbindung nach Tab-Rückkehr fehlgeschlagen: '+(e.message||e))}
+  finally{
+    onlineResumeBusy=false;
+    if(onlineResumeQueued){onlineResumeQueued=false;if(!document.hidden)resumeOnlinePresence()}
+  }
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)resumeOnlinePresence()});
+window.addEventListener('focus',()=>resumeOnlinePresence());
+window.addEventListener('pageshow',()=>resumeOnlinePresence());
 
 // Account-System: Supabase Auth speichert Passwort und UUID. Die Tabelle
 // public.player_profiles speichert den eindeutigen Spielernamen zur UUID.
