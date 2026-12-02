@@ -31,6 +31,7 @@ h2{margin:0 0 2px;font-size:20px;letter-spacing:.2em;text-transform:uppercase;co
 #authPanel{padding:12px;border:1px solid #4fd1ff66;background:#06131fdd;text-align:left;display:grid;gap:9px}#authPanel input{width:100%;padding:11px;background:#0e2233;color:#fff;border:1px solid #4fd1ff66;border-radius:3px;font:600 14px system-ui;user-select:text}#authPanel .authTabs{display:grid;grid-template-columns:1fr 1fr;gap:7px}#authPanel .authTabs button{padding:9px;font-size:12px}#authPanel .authTabs button.active{background:#4fd1ff;color:#04121c}#authStatus{font:500 12px/1.4 system-ui,sans-serif;color:#d7eaf4;overflow-wrap:anywhere}#accountInfo{font:500 12px/1.4 system-ui,sans-serif;color:#bfe3f2;overflow-wrap:anywhere}#telemetryNote{padding:10px 12px;border:1px solid #4fd1ff55;background:#071522cc;text-align:left;font:500 12px/1.45 system-ui,sans-serif;color:#d7eaf4}
 #telemetryNote{padding:10px 12px;border:1px solid #4fd1ff55;background:#071522cc;text-align:left;font:500 12px/1.45 system-ui,sans-serif;color:#d7eaf4}
 #telemetryNote>b{display:block;color:#7cddff;font-size:13px;margin-bottom:4px}
+#onlinePlayers{padding:10px 12px;border:1px solid #4fd1ff55;background:#071522cc;text-align:left;font:500 12px/1.45 system-ui,sans-serif;color:#d7eaf4}#onlinePlayers b{color:#7cddff}#onlinePlayerNames{margin-top:4px;overflow-wrap:anywhere;opacity:.85}
 #telemetryNote p{margin:4px 0 8px}
 #telemetryNote label{display:flex;gap:8px;align-items:flex-start;cursor:pointer}
 #telemetryNote input{flex:0 0 auto;margin:3px 0 0;accent-color:#4fd1ff}
@@ -115,6 +116,10 @@ select{font:600 14px system-ui;padding:8px;background:#1b2b3b;color:#fff;border:
   <div id="authStatus" role="status">Melde dich an (für Online-Modi) oder spiele direkt als Gast.</div>
   <div id="accountInfo" hidden></div>
   <button id="authLogout" type="button" class="s" hidden>Abmelden</button>
+</div>
+<div id="onlinePlayers" aria-live="polite">
+  <b>SPIELER ONLINE: <span id="onlineCount">0</span></b>
+  <div id="onlinePlayerNames">Verbinde dich mit deinem Account, um online angezeigt zu werden.</div>
 </div>
 <div id="telemetryNote">
   <b>Nutzungsbedingungen und Spielprotokoll</b>
@@ -212,6 +217,58 @@ const authClient=(window.supabase&&window.supabase.createClient)?window.supabase
 let authUser=null,authMode='login',authBusy=false;
 let telemetryOn=false, uploadQueue=[], uploadBusy=false, tmFail=0, tmNext=0;
 let playerName='', sessionId='';
+// ===== Globale Online-Spieleranzeige über Supabase Realtime Presence =====
+// Keine Datenbanktabelle nötig. Die Realtime-Presence-Liste ist temporär und
+// wird automatisch bereinigt, wenn eine Verbindung ausläuft.
+let onlineChannel=null, onlineTimer=null, onlineSessionKey='', onlineLastTrack=0;
+const ONLINE_TOPIC='frontline-online-players';
+function renderOnlinePlayers(){
+  const count=byId('onlineCount'),names=byId('onlinePlayerNames');
+  if(!count||!names)return;
+  const state=onlineChannel?.presenceState?.()||{};
+  const all=Object.values(state).flat().filter(p=>p&&p.id&&p.name);
+  const unique=new Map();
+  for(const p of all)if(!unique.has(p.id))unique.set(p.id,p.name);
+  count.textContent=String(unique.size);
+  names.textContent=unique.size?[...unique.values()].sort((a,b)=>a.localeCompare(b)).join(' · '):'Aktuell ist kein Account online.';
+}
+async function stopOnlinePresence(){
+  if(onlineTimer){clearInterval(onlineTimer);onlineTimer=null}
+  const ch=onlineChannel;onlineChannel=null;onlineSessionKey='';
+  if(ch){try{await ch.untrack()}catch(e){}try{await ch.unsubscribe()}catch(e){}}
+  renderOnlinePlayers();
+}
+async function startOnlinePresence(user,name){
+  if(!user?.id||!name||!window.supabase?.createClient)return;
+  if(onlineChannel&&onlineSessionKey===user.id){await refreshOnlinePresence(name);return}
+  await stopOnlinePresence();
+  onlineSessionKey=user.id;
+  const client=window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{params:{eventsPerSecond:5}}});
+  const ch=client.channel(ONLINE_TOPIC,{config:{presence:{key:user.id},broadcast:{self:false}}});
+  onlineChannel=ch;
+  ch.on('presence',{event:'sync'},renderOnlinePlayers);
+  ch.on('presence',{event:'join'},renderOnlinePlayers);
+  ch.on('presence',{event:'leave'},renderOnlinePlayers);
+  const track=async()=>{
+    if(onlineChannel!==ch)return;
+    const result=await ch.track({id:user.id,name:String(name).slice(0,16),last_seen:new Date().toISOString()});
+    if(result==='ok')onlineLastTrack=Date.now();
+  };
+  ch.subscribe(async status=>{
+    if(onlineChannel!==ch)return;
+    if(status==='SUBSCRIBED'){
+      try{await track();renderOnlinePlayers();if(!onlineTimer)onlineTimer=setInterval(()=>track().catch(()=>{}),20000)}
+      catch(e){log('WARN','Online-Presence konnte nicht gesendet werden: '+(e.message||e))}
+    }else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
+      log('WARN','Online-Presence-Verbindung unterbrochen: '+status);
+    }
+  });
+}
+async function refreshOnlinePresence(name){
+  const ch=onlineChannel;if(!ch)return;
+  try{await ch.track({id:authUser.id,name:String(name).slice(0,16),last_seen:new Date().toISOString()})}catch(e){}
+}
+
 // Account-System: Supabase Auth speichert Passwort und UUID. Die Tabelle
 // public.player_profiles speichert den eindeutigen Spielernamen zur UUID.
 // Da das Spiel keine E-Mail abfragt, wird intern username@frontline.game verwendet.
@@ -234,6 +291,7 @@ async function showAccount(user){
   info.hidden=!user;out.hidden=!user;
   if(user){info.textContent='Angemeldet als '+(name||'Spieler')+'';authMessage(name?'Account angemeldet. Du kannst jetzt spielen.':'Account angemeldet, aber das Spielerprofil fehlt. Bitte einmal abmelden und erneut anmelden.');}
   else{info.textContent='';authMessage('Bitte einloggen oder einen Account erstellen.');}
+  if(user&&name)startOnlinePresence(user,name);else stopOnlinePresence();
 }
 async function submitAuth(){
   if(authBusy)return;
@@ -261,6 +319,7 @@ async function submitAuth(){
     authMessage(m);
   }finally{authBusy=false;byId('authSubmit').disabled=false}
 }
+window.addEventListener('pagehide',()=>{if(onlineChannel){try{onlineChannel.untrack()}catch(e){}}});
 async function initAuth(){try{const {data,error}=await authClient.auth.getSession();if(error)throw error;await showAccount(data.session?.user||null);authClient.auth.onAuthStateChange((_event,session)=>{showAccount(session?.user||null)});}catch(e){authMessage('Account-System nicht erreichbar: '+(e.message||e))}}
 // ===== Online-Modus (PvP & Co-op) über Supabase Realtime Broadcast/Presence – keine Datenbanktabelle nötig =====
 // Co-op: Spieler 1 (Host) simuliert Gegner, Wellen, Drops und Punkte; Spieler 2 (Gast) bekommt Snapshots (interpoliert) und sendet seine Treffer.
