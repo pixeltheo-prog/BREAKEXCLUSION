@@ -226,7 +226,13 @@ function renderOnlinePlayers(){
   const count=byId('onlineCount'),names=byId('onlinePlayerNames');
   if(!count||!names)return;
   const state=onlineChannel?.presenceState?.()||{};
-  const all=Object.values(state).flat().filter(p=>p&&p.id&&p.name);
+  const now=Date.now();
+  // Nur Spieler anzeigen, deren letzter erfolgreicher Ping höchstens 5 Sekunden alt ist.
+  const all=Object.values(state).flat().filter(p=>{
+    if(!p||!p.id||!p.name||!p.last_seen)return false;
+    const seen=Date.parse(p.last_seen);
+    return Number.isFinite(seen)&&now-seen<=5000&&now>=seen-1000;
+  });
   const unique=new Map();
   for(const p of all)if(!unique.has(p.id))unique.set(p.id,p.name);
   count.textContent=String(unique.size);
@@ -252,12 +258,12 @@ async function startOnlinePresence(user,name){
   const track=async()=>{
     if(onlineChannel!==ch)return;
     const result=await ch.track({id:user.id,name:String(name).slice(0,16),last_seen:new Date().toISOString()});
-    if(result==='ok')onlineLastTrack=Date.now();
+    if(result==='ok'){onlineLastTrack=Date.now();renderOnlinePlayers();}
   };
   ch.subscribe(async status=>{
     if(onlineChannel!==ch)return;
     if(status==='SUBSCRIBED'){
-      try{await track();renderOnlinePlayers();if(!onlineTimer)onlineTimer=setInterval(()=>track().catch(()=>{}),20000)}
+      try{await track();renderOnlinePlayers();if(!onlineTimer)onlineTimer=setInterval(()=>{if(onlineChannel===ch&&ch.state==='joined'){track().catch(e=>log('WARN','Online-Presence-Aktualisierung fehlgeschlagen: '+(e.message||e)));}if(onlineChannel===ch)renderOnlinePlayers();},1000)}
       catch(e){log('WARN','Online-Presence konnte nicht gesendet werden: '+(e.message||e))}
     }else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
       log('WARN','Online-Presence-Verbindung unterbrochen: '+status);
@@ -266,7 +272,7 @@ async function startOnlinePresence(user,name){
 }
 async function refreshOnlinePresence(name){
   const ch=onlineChannel;if(!ch)return;
-  try{await ch.track({id:authUser.id,name:String(name).slice(0,16),last_seen:new Date().toISOString()})}catch(e){}
+  try{const result=await ch.track({id:authUser.id,name:String(name).slice(0,16),last_seen:new Date().toISOString()});if(result==='ok'){onlineLastTrack=Date.now();renderOnlinePlayers();}}catch(e){log('WARN','Online-Presence-Aktualisierung fehlgeschlagen: '+(e.message||e))}
 }
 
 // Account-System: Supabase Auth speichert Passwort und UUID. Die Tabelle
